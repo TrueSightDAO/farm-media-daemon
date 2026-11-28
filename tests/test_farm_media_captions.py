@@ -60,19 +60,33 @@ def test_enrich_one_writes_vtt_and_swaps_description(tmp_path, monkeypatch):
         end = 1.0
         text = "Ola mundo"
 
-    def fake_transcribe(mp4, model_name="base", language="pt"):
-        return "Ola mundo", [Seg()]
+    def fake_bilingual(mp4, model_name="base", language="auto"):
+        # enrich_one now goes through the bilingual path so the spoken
+        # language survives alongside the English translation.
+        return {
+            "lang": "pt",
+            "text_native": "Ola mundo",
+            "segments": [Seg()],
+            "text_en": "Hello world",
+            "en_segments": [Seg()],
+        }
 
-    monkeypatch.setattr(fc, "transcribe_en", fake_transcribe)
+    monkeypatch.setattr(fc, "transcribe_bilingual", fake_bilingual)
     changed = fc.enrich_one(str(mp4), str(sc), sidecar, "base", "pt")
     assert changed is True
     out = json.load(open(sc))
-    assert out["transcript_en"] == "Ola mundo"
+    assert out["transcript_en"] == "Hello world"
+    assert out["lang"] == "pt"
+    assert out["transcript_native"] == "Ola mundo"
     assert out["vtt"] == "clip.mp4.en.vtt"
+    assert out["vtt_native"] == "clip.mp4.pt.vtt"
     assert out["description_original"] == "orig ctx"
-    # 3-line layout keeps the context intro (governor, 2026-09-07); no GPS in
-    # this sidecar, so no place line is woven in.
-    assert out["description"] == "orig ctx\n\nOla mundo"
+    # Context intro is kept first; the spoken track follows, then its English
+    # translation. No GPS in this sidecar, so no place line is woven in.
+    assert out["description"].startswith("orig ctx")
+    assert out["description"].index("Ola mundo") < out["description"].index(
+        "Hello world"
+    )
     assert (tmp_path / "clip.mp4.en.vtt").exists()
 
 

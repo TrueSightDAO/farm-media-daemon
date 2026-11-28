@@ -50,11 +50,47 @@ except Exception:  # pragma: no cover - importable standalone
 LOG = logging.getLogger("farm_media_captions")
 
 DESC_MAX_CHARS = 4400  # YouTube description cap is 5000; keep margin.
-DEFAULT_LANG = "pt"
+DEFAULT_LANG = "pt"  # legacy forced default; "auto" = let whisper detect
+LANG_AUTO = "auto"
+# Per-language cap inside the description. Both tracks must survive: the old
+# single [:DESC_MAX_CHARS] truncation would cut the English away entirely when
+# the native transcript was long, defeating the point of keeping both.
+TRANSCRIPT_BLOCK_MAX = 1600
+
+LANG_NAMES = {
+    "zh": "Chinese",
+    "cmn": "Chinese",
+    "yue": "Cantonese",
+    "pt": "Portuguese",
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ru": "Russian",
+    "ar": "Arabic",
+    "hi": "Hindi",
+    "id": "Indonesian",
+    "nl": "Dutch",
+}
 BACKOFF_S = 30
 
 
 # --------------------------------------------------------------------------- pure helpers
+def _clip_block(text, limit: int = TRANSCRIPT_BLOCK_MAX) -> str:
+    """Trim one language's transcript to its own budget, with a visible marker.
+
+    Per-block (not one global) so a long Chinese transcript cannot evict the
+    English one -- both are the point.
+    """
+    t = (text or "").strip()
+    if not t or len(t) <= limit:
+        return t
+    return t[:limit].rstrip() + " \u2026"
+
+
 def _ts(seconds: float) -> str:
     """Format seconds as WebVTT cue timestamp (HH:MM:SS.mmm)."""
     ms = int(round(seconds * 1000))
@@ -81,18 +117,26 @@ def build_vtt(segments) -> str:
 
 
 def build_description(
-    transcript: str, existing: str = "", place: str = "", visual: str = ""
+    transcript: str,
+    existing: str = "",
+    place: str = "",
+    visual: str = "",
+    native: str = "",
+    native_lang: str = "",
 ) -> str:
     """The video description is the English translation (governor directive).
 
     Layout (governor, 2026-09-07; visual line added 2026-10-25): context intro,
     then a place line, then the visual gist, then the English translation. The
     place and visual lines are omitted when absent; the context intro is kept
-    when the transcript is empty (no speech / instrumental clip). Visual sits
+    when the transcript is empty (no speech / instrumental clip). A non-English
+    spoken language is kept verbatim, labelled, ahead of the English translation
+    (governor, 2026-11-26) -- index both languages, don't discard the source. Visual sits
     before the transcript because it is scene-setting -- for a silent clip it
     IS the description.
     """
-    t = (transcript or "").strip()
+    t = _clip_block(transcript)
+    nat = _clip_block(native)
     ex = (existing or "").strip()
     pl = (place or "").strip()
     vi = (visual or "").strip()
@@ -104,6 +148,13 @@ def build_description(
         parts.append("\U0001f4cd " + pl)  # U+1F4CD location pin
     if vi:
         parts.append(vi)
+    if nat:
+        # The spoken language comes BEFORE the English translation: a reader of
+        # that language should not have to scroll past a translation of their
+        # own words, and this keeps the source legible for retrieval.
+        name = LANG_NAMES.get((native_lang or "").lower(), "")
+        label = ("\u2014 " + name + " transcript \u2014\n") if name else ""
+        parts.append(label + nat)
     if t:
         parts.append(t)
     if not parts:
@@ -563,18 +614,96 @@ def run_visual(
 
 
 # --------------------------------------------------------------------------- whisper
-def transcribe_en(mp4: str, model_name: str = "base", language: str = DEFAULT_LANG):
-    """Translate audio to English text. Returns (plain_text, segments_list)."""
+def _join(segments) -> str:
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+def _is_english_like(lang: str) -> bool:
+    """True for English or an unknown detection -- nothing extra to index."""
+    return not lang or lang.lower().startswith("en")
+
+
+def _label_vtt(vtt: str, lang: str) -> str:
+    """Stamp the language into the WebVTT header line.
+
+    attach_one hardcodes lang="en", so without this a bilingual upload would
+    publish the source-language track labelled English. The header keeps the
+    FILE honest; per-cue language still needs a captions.list update (quota
+    -costing) and is deliberately left out of this change.
+    """
+    name = LANG_NAMES.get((lang or "").lower(), (lang or "").upper())
+    if not name:
+        return vtt
+    return vtt.replace("WEBVTT", "WEBVTT - " + name, 1)
+
+
+def transcribe_bilingual(
+    mp4: str, model_name: str = "base", language: str = LANG_AUTO
+) -> dict:
+    """Transcribe the spoken language verbatim AND translate it to English.
+
+    whisper's task="translate" emits English only -- it throws the source words
+    away. That is wrong for a Chinese (or any non-English) talk: the original
+    speech is itself indexable content, and a Chinese viewer or search should be
+    able to match it. So the model runs TWICE:
+
+      pass 1  task="transcribe" -> native script + detected language
+      pass 2  task="translate"  -> English, pinned to what pass 1 heard
+
+    Pinning pass 2 to pass 1's detection matters: an unconstrained second pass
+    can guess a different language and translate the wrong source.
+
+    Costs ~2x CPU per clip versus translate-only (no YouTube quota either way).
+    Returns dict: lang, text_native, segments, text_en, en_segments. For English
+    or undetectable audio the native fields are empty and this is ~1 pass.
+    """
     from faster_whisper import WhisperModel  # lazy: heavy dep
 
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    kwargs = {"task": "translate", "vad_filter": True}
-    if language:
-        kwargs["language"] = language
-    seg_it, _info = model.transcribe(mp4, **kwargs)
-    segments = list(seg_it)
-    text = " ".join(s.text.strip() for s in segments).strip()
-    return text, segments
+    want = (language or LANG_AUTO).lower()
+    if want in ("", LANG_AUTO):
+        want = None  # let whisper detect
+
+    seg_it, info = model.transcribe(
+        mp4, task="transcribe", vad_filter=True, language=want
+    )
+    native_segments = list(seg_it)
+    text_native = _join(native_segments)
+    detected = (getattr(info, "language", "") or "").lower()
+
+    if _is_english_like(detected):
+        # Already English: the "native" track IS the English text. Skip the
+        # second pass; keeping both would duplicate every word in the
+        # description and halve the usable budget for nothing.
+        return {
+            "lang": detected or "en",
+            "text_native": "",
+            "segments": [],
+            "text_en": text_native,
+            "en_segments": native_segments,
+        }
+
+    en_it, _info = model.transcribe(
+        mp4, task="translate", vad_filter=True, language=detected or want
+    )
+    en_segments = list(en_it)
+    return {
+        "lang": detected,
+        "text_native": text_native,
+        "segments": native_segments,
+        "text_en": _join(en_segments),
+        "en_segments": en_segments,
+    }
+
+
+def transcribe_en(mp4: str, model_name: str = "base", language: str = DEFAULT_LANG):
+    """Legacy English-only path. Kept for callers that want translation alone.
+
+    Returns (plain_text, segments_list) as before. New code should use
+    transcribe_bilingual so the spoken language is not lost.
+    """
+    res = transcribe_bilingual(mp4, model_name=model_name, language=language)
+    return res["text_en"], res["en_segments"]
 
 
 # --------------------------------------------------------------------------- youtube
@@ -672,18 +801,43 @@ def _geo_cache():
 
 
 # --------------------------------------------------------------------------- actions
+def _write_native_vtt(mp4: str, res: dict) -> str:
+    """Write <file>.<lang>.vtt from the native segments; return its path."""
+    tag = (res.get("lang") or "und").lower()
+    path = mp4 + "." + tag + ".vtt"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(_label_vtt(build_vtt(res.get("segments") or []), tag))
+    return path
+
+
 def enrich_one(mp4: str, sc: str, sidecar: dict, model: str, lang: str) -> bool:
     """Transcribe+translate to English; write .vtt; set sidecar description.
     Returns True if the sidecar was modified. Skips if already enriched."""
     if sidecar.get("transcript_en") is not None and sidecar.get("vtt"):
         return False
     LOG.info("transcribing %s", os.path.basename(mp4))
-    text, segments = transcribe_en(mp4, model_name=model, language=lang)
+    res = transcribe_bilingual(mp4, model_name=model, language=lang)
+    text = res["text_en"]
+    segments = res["en_segments"]
+    lang_spoken = res.get("lang") or ""
+    text_native = res.get("text_native") or ""
+
     vtt_path = mp4 + ".en.vtt"
     with open(vtt_path, "w", encoding="utf-8") as fh:
-        fh.write(build_vtt(segments))
+        fh.write(_label_vtt(build_vtt(segments), lang_spoken))
     sidecar["transcript_en"] = text
     sidecar["vtt"] = os.path.basename(vtt_path)
+    sidecar["lang"] = lang_spoken or None
+    if text_native:
+        # The spoken language, verbatim -- indexable on its own terms instead
+        # of only surviving as an English paraphrase.
+        sidecar["transcript_native"] = text_native
+        sidecar["vtt_native"] = os.path.basename(_write_native_vtt(mp4, res))
+    else:
+        # English or undetectable: nothing separate to keep. Clearing any stale
+        # value keeps a re-run from advertising a native track that isn't there.
+        sidecar.pop("transcript_native", None)
+        sidecar.pop("vtt_native", None)
     # Preserve any hand-written summary for reference, then make the EN
     # translation the live description (governor directive).
     if sidecar.get("description"):
@@ -703,7 +857,11 @@ def enrich_one(mp4: str, sc: str, sidecar: dict, model: str, lang: str) -> bool:
                 sidecar["place_address"] = res.get("formatted_address")
                 sidecar["place_id"] = res.get("place_id")
     sidecar["description"] = build_description(
-        text, sidecar.get("description_original", ""), place
+        text,
+        sidecar.get("description_original", ""),
+        place,
+        native=text_native,
+        native_lang=lang_spoken,
     )
     _write_sidecar(sc, sidecar)
     return True
