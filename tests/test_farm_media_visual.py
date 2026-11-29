@@ -142,11 +142,19 @@ def test_visual_one_is_retried_until_cap_then_stops(monkeypatch):
     assert fc.visual_one(entry) is False
 
 
-def test_visual_one_requires_a_url(monkeypatch):
+def test_visual_one_records_reason_when_no_source(monkeypatch):
+    """No URL and no resolvable file must be REPORTED, never silently skipped.
+
+    Contract updated 2026-11-29: a URL is no longer mandatory (originals on
+    local disk are a valid source), but an unresolvable item must still record
+    why. Previously this returned a bare "no raw_url/preview_url".
+    """
     monkeypatch.setattr(fc, "describe_clip", lambda *a, **k: {"description": "x"})
     entry = {"duration_s": 5.0}
     assert fc.visual_one(entry) is True
-    assert entry["visual_error"] == "no raw_url/preview_url"
+    assert entry["visual_error"], "failure reason must be recorded"
+    assert "no raw_url/preview_url" in entry["visual_error"]
+    assert "visual_description" not in entry
 
 
 # ----------------------------------------------------------------- describe_clip
@@ -173,11 +181,15 @@ def test_run_visual_archive_filter_skips_other_sidecars(monkeypatch, tmp_path):
         ("other.zip.archive.json", "B.MOV"),
     ):
         (zdir / name).write_text(
-            _json.dumps({"entries": {clip: {"raw_url": "https://x/y.MOV", "duration_s": 5}}}),
+            _json.dumps(
+                {"entries": {clip: {"raw_url": "https://x/y.MOV", "duration_s": 5}}}
+            ),
             encoding="utf-8",
         )
-    cfg = {"archive": {"roots": [{"zip_dir": str(zdir)}]},
-           "captions": {"visual_frame_fracs": [0.5]}}
+    cfg = {
+        "archive": {"roots": [{"zip_dir": str(zdir)}]},
+        "captions": {"visual_frame_fracs": [0.5]},
+    }
 
     seen = []
     monkeypatch.setattr(

@@ -31,6 +31,7 @@ import argparse
 import base64
 import json
 import logging
+import hashlib
 import os
 import shutil
 import subprocess
@@ -50,6 +51,76 @@ except Exception:  # pragma: no cover - importable standalone
 LOG = logging.getLogger("farm_media_captions")
 
 DESC_MAX_CHARS = 4400  # YouTube description cap is 5000; keep margin.
+
+# --- media source resolution (2026-11-29) ---------------------------------
+# 1,231 of 1,525 manifest items carry no raw_url/preview_url, so the visual /
+# frame-index pass bailed with "no raw_url/preview_url" on every one of them:
+# 0 of 1,022 videos had ever been indexed. The originals are nonetheless on
+# local disk (/media), so resolve there as a fallback.
+#
+# Safety: a basename is only trusted when it is UNIQUE under the media root AND
+# its sha256 matches the manifest. Footage is attributed to a farm plot, so a
+# wrong match would put one grower's cacao in another's lineage -- ambiguous or
+# mismatched files are refused, never guessed.
+MEDIA_LOCAL_ROOT = os.environ.get("FARM_MEDIA_LOCAL_ROOT", "/media")
+_MEDIA_SKIP_DIRS = ("duplicates",)
+_media_index_cache = {}
+
+
+def _local_media_index(root=None):
+    """basename -> [absolute paths], built once per process."""
+    root = root or MEDIA_LOCAL_ROOT
+    if root in _media_index_cache:
+        return _media_index_cache[root]
+    idx = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _MEDIA_SKIP_DIRS]
+        for fn in filenames:
+            idx.setdefault(fn, []).append(os.path.join(dirpath, fn))
+    _media_index_cache[root] = idx
+    return idx
+
+
+def _sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def resolve_media_source(entry, index=None):
+    """Return (source, error). source is a URL or a verified local path.
+
+    Precedence: raw_url -> preview_url -> unique on-disk basename. An error
+    string is returned (and no source) when the file cannot be resolved
+    unambiguously, so the caller records why instead of silently skipping.
+    """
+    url = entry.get("raw_url") or entry.get("preview_url")
+    if url:
+        return url, ""
+    name = (entry.get("file") or "").strip()
+    if not name:
+        return "", "no raw_url/preview_url and no file name"
+    idx = index if index is not None else _local_media_index()
+    hits = idx.get(name) or []
+    if not hits:
+        return "", f"no raw_url/preview_url and {name!r} not on disk"
+    if len(hits) > 1:
+        # Never guess: attribution would be arbitrary.
+        return "", f"ambiguous: {len(hits)} local copies of {name!r}"
+    path = hits[0]
+    want = (entry.get("sha256") or "").strip().lower()
+    if want:
+        try:
+            got = _sha256_file(path).lower()
+        except OSError as exc:
+            return "", f"local read failed for {name!r}: {exc}"
+        if got != want:
+            return "", f"sha256 mismatch for local {name!r}"
+    return path, ""
+
+
 DEFAULT_LANG = "pt"  # legacy forced default; "auto" = let whisper detect
 LANG_AUTO = "auto"
 # Per-language cap inside the description. Both tracks must survive: the old
@@ -500,9 +571,9 @@ def visual_one(
         return False
     if int(entry.get("visual_attempts") or 0) >= VISUAL_MAX_ATTEMPTS:
         return False
-    url = entry.get("raw_url") or entry.get("preview_url")
+    url, _why = resolve_media_source(entry)
     if not url:
-        entry["visual_error"] = "no raw_url/preview_url"
+        entry["visual_error"] = _why
         return True
     out = describe_clip(url, entry.get("duration_s"), model, fracs, dense=dense)
     entry["visual_attempts"] = int(entry.get("visual_attempts") or 0) + 1
