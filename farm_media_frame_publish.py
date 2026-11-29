@@ -219,12 +219,14 @@ def fetch_github_tree(repo: str = GITHUB_RAW_REPO, token: str | None = None):
 
 
 def publish_one(
-    entry, fetch_preview, extract, put, repo, token, message="Add frame shot"
+    entry, fetch_bytes, extract, put, repo, token, message="Add frame shot"
 ):
     """Fetch/extract one frame then upload it. Returns (status, detail)."""
     farm, stem, t_s = entry["farm_id"], entry["stem"], entry["t_s"]
     if entry["source"] == "preview":
-        data = fetch_preview(s3_preview_key(farm, stem))
+        key = s3_preview_key(farm, stem)
+        url = key if key.startswith("http") else f"{S3_BASE}/{key}"
+        data = fetch_bytes(url)
     else:
         raw_url = entry.get("raw_url") or (
             f"{S3_BASE}/raw/{farm}/{entry['file']}" if entry.get("file") else ""
