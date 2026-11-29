@@ -314,6 +314,16 @@ def run(
     index_path: str,
 ) -> dict:
     manifests = load_manifests(manifest_dir)
+
+    # A missing/empty manifest dir used to yield a cheerful exit 0 with
+    # "manifests": 0 -- the timer would then run forever doing nothing while
+    # systemd reported success. That is exactly the silent-daemon failure this
+    # unit exists to avoid, so treat it as a hard error instead.
+    if not manifests:
+        return {
+            "manifests": 0,
+            "error": f"no manifests found in {manifest_dir!r}",
+        }
     report = {
         "manifests": len(manifests),
         "transcribed": 0,
@@ -407,7 +417,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="transcribe + frame-index farm media")
     ap.add_argument(
         "--manifest-dir",
-        default=os.environ.get("FARM_MEDIA_MANIFEST_DIR", "/tmp/farm_media_manifests"),
+        default=os.environ.get(
+            "FARM_MEDIA_MANIFEST_DIR", "/opt/truesight_autopilot/farm_media_manifests"
+        ),
     )
     ap.add_argument("--config", default=os.environ.get("FARM_MEDIA_CONFIG", ""))
     ap.add_argument("--model", default="")
@@ -443,6 +455,17 @@ def main(argv=None) -> int:
             )
         print(f"\n{len(hits)} frame(s) matched")
         return 0
+
+    # Guard at the entry point: an empty/missing manifest dir used to exit 0
+    # with "manifests": 0, so the timer would tick forever doing nothing while
+    # systemd reported success. Refuse to look healthy instead.
+    if not args.dry_run and not load_manifests(args.manifest_dir):
+        print(
+            f"ERROR: no manifests found in {args.manifest_dir!r} -- refusing to "
+            "report success. Check FARM_MEDIA_MANIFEST_DIR / mount.",
+            file=sys.stderr,
+        )
+        return 2
 
     report = run(
         manifest_dir=args.manifest_dir,

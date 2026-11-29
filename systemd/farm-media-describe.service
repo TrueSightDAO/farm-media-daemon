@@ -14,10 +14,15 @@ WorkingDirectory=/opt/truesight_autopilot/farm_media_daemon
 ExecStart=/opt/truesight_autopilot/.venv/bin/python /opt/truesight_autopilot/farm_media_daemon/farm_media_describe.py \
     --manifest-dir ${FARM_MEDIA_MANIFEST_DIR} \
     --config ${FARM_MEDIA_CONFIG} \
-    --limit 25 \
+    --limit 8 \
     --index-path /opt/truesight_autopilot/farm_media_manifests/frame_index.json
 # whisper int8 on a t3.medium (2 vCPU) is CPU-bound and slow by design: a
 # bounded batch every run keeps the box responsive for Edgar / the shop.
+# Measured: ~70s/video for whisper base on this 2 vCPU box, so 8 items is
+# ~10min of transcription plus the frame-index pass. TimeoutStartSec is the
+# oneshot equivalent of a runtime cap: a wedged run is killed instead of
+# pinning the box and stacking behind the next tick.
+TimeoutStartSec=2700
 Nice=15
 CPUSchedulingPolicy=batch
 IOSchedulingClass=idle

@@ -295,3 +295,60 @@ def test_resolve_s3_url_prefers_explicit_then_basename():
     assert got.endswith("/raw/ns/x.mp4")
     assert fd.resolve_s3_url({"file": "y.mp4"}, {}) == ""
     assert fd.resolve_s3_url({"file": "y.mp4"}) == ""
+
+
+# --- regression: silent no-op guard (2026-11-29) ---------------------------
+# A missing/empty manifest dir used to return exit 0 with "manifests": 0, so
+# the systemd timer would tick forever doing nothing while reporting success.
+# That is the exact silent-daemon failure this unit was created to prevent.
+
+
+def test_missing_manifest_dir_exits_nonzero(tmp_path):
+    import farm_media_describe as d
+
+    rc = d.main(["--manifest-dir", str(tmp_path / "nope"), "--limit", "1"])
+    assert rc == 2, "empty manifest dir must NOT exit 0"
+
+
+def test_empty_manifest_dir_exits_nonzero(tmp_path):
+    import farm_media_describe as d
+
+    rc = d.main(["--manifest-dir", str(tmp_path), "--limit", "1"])
+    assert rc == 2
+
+
+def test_default_manifest_dir_is_not_tmp(monkeypatch):
+    """Default must not be /tmp: the unit sets PrivateTmp=true, so anything
+    under /tmp is invisible to the service."""
+    import farm_media_describe as d
+
+    monkeypatch.delenv("FARM_MEDIA_MANIFEST_DIR", raising=False)
+    captured = {}
+
+    def _fake_run(**kw):
+        captured.update(kw)
+        return {"manifests": 1}
+
+    monkeypatch.setattr(d, "run", _fake_run)
+    monkeypatch.setattr(d, "load_manifests", lambda p: {"x": {}})
+    d.main(["--limit", "1"])
+    assert not captured["manifest_dir"].startswith("/tmp/")
+
+
+def test_run_reports_dict_when_no_manifests(tmp_path):
+    """run() returns a report dict, never a bare int that json.dumps prints."""
+    import farm_media_describe as d
+
+    rep = d.run(
+        manifest_dir=str(tmp_path),
+        model="",
+        language="",
+        vision_model="",
+        limit=1,
+        passes="transcribe",
+        dry_run=True,
+        index_path="",
+    )
+    assert isinstance(rep, dict)
+    assert rep["manifests"] == 0
+    assert "error" in rep
