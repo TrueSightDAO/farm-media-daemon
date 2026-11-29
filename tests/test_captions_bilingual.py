@@ -32,8 +32,17 @@ class _FakeModel:
     def __init__(self, *a, **k):
         pass
 
-    def transcribe(self, path, task="transcribe", vad_filter=True, language=None):
-        _FakeModel.calls.append({"task": task, "language": language})
+    def transcribe(
+        self,
+        path,
+        task="transcribe",
+        vad_filter=True,
+        language=None,
+        multilingual=False,
+    ):
+        _FakeModel.calls.append(
+            {"task": task, "language": language, "multilingual": multilingual}
+        )
         if task == "transcribe":
             return iter([_Seg(0.0, 2.0, "今天我们从云南来")]), _Info("zh")
         return iter([_Seg(0.0, 2.0, "Today we come from Yunnan")]), _Info("zh")
@@ -65,8 +74,17 @@ def test_second_pass_is_pinned_to_the_detected_language(monkeypatch):
 
 def test_english_audio_does_not_duplicate_itself(monkeypatch):
     class EngModel(_FakeModel):
-        def transcribe(self, path, task="transcribe", vad_filter=True, language=None):
-            _FakeModel.calls.append({"task": task, "language": language})
+        def transcribe(
+            self,
+            path,
+            task="transcribe",
+            vad_filter=True,
+            language=None,
+            multilingual=False,
+        ):
+            _FakeModel.calls.append(
+                {"task": task, "language": language, "multilingual": multilingual}
+            )
             return iter([_Seg(0, 1, "hello there")]), _Info("en")
 
     import faster_whisper
@@ -145,8 +163,9 @@ def test_enrich_one_persists_native_track(tmp_path, monkeypatch):
     assert out["transcript_en"] == "Today we come from Yunnan"
     assert (tmp_path / "clip.mp4.zh.vtt").exists()
     assert "\u4eca\u5929" in open(tmp_path / "clip.mp4.zh.vtt", encoding="utf-8").read()
-    # English VTT must be labelled, not silently claimed as "en" content.
-    assert "Chinese" in open(tmp_path / "clip.mp4.en.vtt", encoding="utf-8").readline()
+    # The .en.vtt holds the translation, so it must be labelled English -- the
+    # Chinese label belongs on the native track, which is asserted above.
+    assert "English" in open(tmp_path / "clip.mp4.en.vtt", encoding="utf-8").readline()
 
 
 def test_enrich_one_clears_stale_native_on_english_clip(tmp_path, monkeypatch):
