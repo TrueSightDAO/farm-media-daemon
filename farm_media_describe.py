@@ -312,6 +312,7 @@ def run(
     passes: str,
     dry_run: bool,
     index_path: str,
+    max_usd: float = 0.0,
 ) -> dict:
     manifests = load_manifests(manifest_dir)
 
@@ -331,6 +332,9 @@ def run(
         "indexed": 0,
         "index_failed": 0,
         "touched": [],
+        "usd_estimated": 0.0,
+        "usd_cap": float(max_usd or 0.0),
+        "usd_cap_hit": False,
     }
 
     if "transcribe" in passes:
@@ -365,7 +369,16 @@ def run(
 
     if "index" in passes:
         budget = limit
+        # Hard spend ceiling. Cost was bounded by VISUAL_MAX_ATTEMPTS per clip,
+        # but NOTHING bounded dollars: --limit caps clips per tick, not money.
+        # Checked BEFORE the call, so the ceiling can never be blown by one
+        # call's worth. Without this a mis-set --limit spends quietly.
+        usd_cap = float(max_usd or 0.0)
+        usd_spent = 0.0
+        capped = False
         for farm_id, data in manifests.items():
+            if capped:
+                break
             changed = False
             for item in data.get("items") or []:
                 if budget is not None and budget <= 0:
@@ -377,11 +390,22 @@ def run(
                     report["indexed"] += 1
                     report.setdefault("would", []).append(f"{label} [index]")
                 else:
+                    if usd_cap > 0 and usd_spent + caps.INDEX_CALL_USD_EST > usd_cap:
+                        report["usd_cap_hit"] = True
+                        capped = True
+                        print(
+                            f"  usd cap reached: spent ${usd_spent:.4f} of "
+                            f"${usd_cap:.4f}, stopping before {label}",
+                            file=sys.stderr,
+                        )
+                        break
                     if caps.visual_one(item, vision_model, dense=True, force=True):
                         changed = True
                         ok = bool(item.get("frame_index"))
                         report["indexed" if ok else "index_failed"] += 1
                         report["touched"].append(f"{label} [index]")
+                    usd_spent += caps.INDEX_CALL_USD_EST
+                    report["usd_estimated"] = round(usd_spent, 6)
                 if budget is not None:
                     budget -= 1
             if changed:
@@ -431,6 +455,16 @@ def main(argv=None) -> int:
     )
     ap.add_argument("--index-path", default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--max-usd",
+        type=float,
+        default=float(os.environ.get("FARM_MEDIA_MAX_USD") or 0),
+        help=(
+            "Hard ceiling on ESTIMATED Gemini spend for the index pass, in USD. "
+            "Checked before each call so it cannot be exceeded by one call's worth. "
+            "0 (default) = no ceiling."
+        ),
+    )
     ap.add_argument("--search", default="", help="query the existing index and exit")
     ap.add_argument("--search-farm", default="")
     ap.add_argument("--cacao-only", action="store_true")
@@ -476,6 +510,7 @@ def main(argv=None) -> int:
         passes={p.strip() for p in args.passes.split(",") if p.strip()},
         dry_run=args.dry_run,
         index_path=index_path,
+        max_usd=args.max_usd,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

@@ -258,6 +258,23 @@ def build_description(
 VISION_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 VISION_MODEL = os.environ.get("FARM_MEDIA_GEMINI_MODEL", "gemini-3-flash-preview")
 VISUAL_FRAME_FRACS = (0.15, 0.50, 0.85)
+
+# --- spend accounting ------------------------------------------------------
+# Measured on this box 2026-11-29 via the FREE countTokens endpoint: one dense
+# 12-frame index call is 13,239 input tokens (12 x 1,100 image + 39 prompt) and
+# produces ~1,200 tokens of per-frame JSON. Priced at Gemini 3 Flash Preview
+# $0.50/M input, $3.00/M output (the conservative end of quoted pricing).
+# These are ESTIMATES used only to enforce a ceiling -- they are deliberately
+# rounded up so the cap errs toward stopping early, never toward overspending.
+INDEX_INPUT_TOKENS = 13239
+INDEX_OUTPUT_TOKENS_EST = 1200
+USD_PER_MTOK_INPUT = 0.50
+USD_PER_MTOK_OUTPUT = 3.00
+INDEX_CALL_USD_EST = round(
+    INDEX_INPUT_TOKENS * USD_PER_MTOK_INPUT / 1_000_000
+    + INDEX_OUTPUT_TOKENS_EST * USD_PER_MTOK_OUTPUT / 1_000_000,
+    6,
+)
 VISUAL_MAX_ATTEMPTS = 3
 VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 
