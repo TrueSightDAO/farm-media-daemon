@@ -231,8 +231,12 @@ VISUAL_PROMPT = (
     "people, environment or generic packaging.\n"
     '- "frame_index": one entry per sampled frame, in the order given, each '
     'with "index" (0-based), "cacao_visible" (true only if cacao beans or a '
-    'cacao product are actually visible in THAT frame) and "cacao_stage" '
-    "(the observable stage in that frame).\n"
+    'cacao product are actually visible in THAT frame), "cacao_stage" '
+    '(the observable stage in that frame), "objects" (short lowercase '
+    "tags for the countable things actually visible in THAT frame -- e.g. "
+    "person, machete, fermentation_box, drying_bed, jute_sack, truck, "
+    "cacao_pod, cacao_bean, scale, notebook; [] if nothing identifiable) and "
+    "caption (one short plain sentence for that single frame).\n"
     '- "cacao_stage": the stage for the clip as a whole -- observable only: '
     "whole_pod|wet_beans|fermenting|drying|dried_beans|roasted|nibs|liquor|bar"
     '|powder, else "none". Never a grade (bulk/gourmet): that is not visible '
@@ -257,8 +261,22 @@ VISUAL_SCHEMA = {
                     "index": {"type": "INTEGER"},
                     "cacao_visible": {"type": "BOOLEAN"},
                     "cacao_stage": {"type": "STRING"},
+                    # Per-frame object inventory (2026-11-26). The question
+                    # "which frames show a fermentation box?" needs objects
+                    # bound to THIS frame, not a clip-wide tag list. Kept as
+                    # free-form tags rather than an enum: footage legitimately
+                    # contains machetes, sacks, trucks, scales -- enumerating
+                    # cacao vocabulary only would make every frame "[]".
+                    "objects": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "caption": {"type": "STRING"},
                 },
-                "required": ["index", "cacao_visible", "cacao_stage"],
+                "required": [
+                    "index",
+                    "cacao_visible",
+                    "cacao_stage",
+                    "objects",
+                    "caption",
+                ],
             },
         },
     },
@@ -461,6 +479,7 @@ def visual_one(
     model: str = "",
     fracs=VISUAL_FRAME_FRACS,
     dense: bool = False,
+    force: bool = False,
 ) -> bool:
     """Describe ONE sidecar entry in place. True when the dict changed.
 
@@ -474,7 +493,10 @@ def visual_one(
     """
     if not isinstance(entry, dict):
         return False
-    if (entry.get("visual_description") or "").strip():
+    # `force` exists for the frame-index backfill: an entry can carry a
+    # visual_description from the pre-2026-11-26 era yet no frame_index, and the
+    # plain idempotency guard would then skip it forever.
+    if not force and (entry.get("visual_description") or "").strip():
         return False
     if int(entry.get("visual_attempts") or 0) >= VISUAL_MAX_ATTEMPTS:
         return False

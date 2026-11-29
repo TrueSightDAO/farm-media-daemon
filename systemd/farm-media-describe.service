@@ -1,0 +1,25 @@
+[Unit]
+Description=Farm media describe — transcription (EN/ZH/PT) + per-frame object index
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=/opt/truesight_autopilot/.env
+Environment=FARM_MEDIA_MANIFEST_DIR=/opt/truesight_autopilot/farm_media_manifests
+Environment=FARM_MEDIA_CONFIG=/opt/truesight_autopilot/media_archive_daemon_config.yaml
+WorkingDirectory=/opt/truesight_autopilot/farm_media_daemon
+ExecStart=/opt/truesight_autopilot/.venv/bin/python /opt/truesight_autopilot/farm_media_daemon/farm_media_describe.py \
+    --manifest-dir ${FARM_MEDIA_MANIFEST_DIR} \
+    --config ${FARM_MEDIA_CONFIG} \
+    --limit 25 \
+    --index-path /opt/truesight_autopilot/farm_media_manifests/frame_index.json
+# whisper int8 on a t3.medium (2 vCPU) is CPU-bound and slow by design: a
+# bounded batch every run keeps the box responsive for Edgar / the shop.
+Nice=15
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+PrivateTmp=true
+NoNewPrivileges=true

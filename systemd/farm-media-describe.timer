@@ -1,0 +1,11 @@
+[Unit]
+Description=Run farm-media-describe hourly (bounded batch, backs off when idle)
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=1h
+AccuracySec=1min
+Unit=farm-media-describe.service
+
+[Install]
+WantedBy=timers.target
