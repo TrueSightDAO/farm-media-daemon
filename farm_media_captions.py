@@ -194,6 +194,7 @@ def build_description(
     visual: str = "",
     native: str = "",
     native_lang: str = "",
+    native_langs=None,
 ) -> str:
     """The video description is the English translation (governor directive).
 
@@ -223,8 +224,17 @@ def build_description(
         # The spoken language comes BEFORE the English translation: a reader of
         # that language should not have to scroll past a translation of their
         # own words, and this keeps the source legible for retrieval.
-        name = LANG_NAMES.get((native_lang or "").lower(), "")
-        label = ("\u2014 " + name + " transcript \u2014\n") if name else ""
+        names = []
+        for code in native_langs or [native_lang]:
+            nm = LANG_NAMES.get((code or "").lower(), (code or "").upper())
+            if nm and nm not in names:
+                names.append(nm)
+        if len(names) > 1:
+            # Code-switched clip: say so, rather than labelling a mix as one
+            # language and misrepresenting what the speaker actually said.
+            label = "\u2014 mixed transcript (" + ", ".join(names) + ") \u2014\n"
+        else:
+            label = ("\u2014 " + names[0] + " transcript \u2014\n") if names else ""
         parts.append(label + nat)
     if t:
         parts.append(t)
@@ -747,6 +757,237 @@ def _label_vtt(vtt: str, lang: str) -> str:
     return vtt.replace("WEBVTT", "WEBVTT - " + name, 1)
 
 
+CODE_SWITCH_MIN_RUN_S = 8.0  # runs shorter than this are folded into a neighbour
+PROBE_WINDOW_S = 30.0  # matches whisper's own 30s encoder window
+PROBE_MAX_WINDOWS = 40  # cap the probe cost; windows are strided past this
+MAX_LANG_RUNS = 12  # beyond this the probe is too fragmented to trust
+
+
+def probe_languages(model, mp4, window_s=PROBE_WINDOW_S, max_windows=PROBE_MAX_WINDOWS):
+    """Detect the language of each ~30s window. Encoder-only, no decoding.
+
+    A single `language=None` detect looks at the OPENING window only and then
+    applies that language to the whole file -- so a speaker who starts in
+    Mandarin and switches to English midway gets the English forced through a
+    Mandarin tokenizer. Probing first tells us *whether* the clip is
+    code-switched before we commit to how to decode it.
+
+    Returns {"windows": [...], "duration": float}, or {} on any failure so the
+    caller can fall back to whisper's own detection.
+    """
+    from faster_whisper.audio import decode_audio
+
+    try:
+        audio = decode_audio(mp4, sampling_rate=16000)
+    except Exception as exc:  # never let a probe failure drop the transcript
+        LOG.warning(
+            "language probe could not decode %s: %s", os.path.basename(mp4), exc
+        )
+        return {}
+    sr = 16000
+    duration = len(audio) / float(sr)
+    if duration <= 0:
+        return {}
+
+    n = int(duration // window_s) + (1 if duration % window_s else 0)
+    idxs = list(range(n))
+    if n > max_windows:
+        # Stride rather than truncate: keep coverage of the tail, where a
+        # mid-clip language switch is most likely to show up.
+        step = n / float(max_windows)
+        idxs = sorted({min(n - 1, int(i * step)) for i in range(max_windows)} | {n - 1})
+
+    windows = []
+    for i in idxs:
+        start = i * window_s
+        end = min(duration, start + window_s)
+        if end - start < 2.0:  # slivers probe unreliably
+            continue
+        chunk = audio[int(start * sr) : int(end * sr)]
+        try:
+            lang, prob, _all = model.detect_language(audio=chunk)
+        except Exception as exc:
+            LOG.warning(
+                "language probe failed at %.0fs of %s: %s",
+                start,
+                os.path.basename(mp4),
+                exc,
+            )
+            continue
+        windows.append(
+            {
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "lang": (lang or "").lower(),
+                "prob": round(float(prob), 3),
+            }
+        )
+    return {"windows": windows, "duration": round(duration, 2)}
+
+
+def language_runs(windows, min_run_s=CODE_SWITCH_MIN_RUN_S):
+    """Merge equal-language windows into contiguous runs.
+
+    A run shorter than `min_run_s` is usually a brief pause mis-detected as a
+    different language; fold it into the longer neighbour instead of paying for
+    a separate decode of a three-second blip.
+    """
+
+    def _coalesce(items):
+        """Merge adjacent runs that ended up sharing a language.
+
+        Folding a short blip into its neighbour can leave two touching runs of
+        the same language; without this they would be decoded separately for no
+        reason and the span list would misreport two language segments.
+        """
+        out = []
+        for r in items:
+            if out and out[-1]["lang"] == r["lang"]:
+                out[-1]["end"] = max(out[-1]["end"], r["end"])
+            else:
+                out.append(dict(r))
+        return out
+
+    runs = []
+    for w in windows:
+        lang = w.get("lang")
+        if not lang:
+            continue
+        if runs and runs[-1]["lang"] == lang:
+            runs[-1]["end"] = max(runs[-1]["end"], w["end"])
+        else:
+            runs.append({"start": w["start"], "end": w["end"], "lang": lang})
+    if len(runs) <= 1:
+        return runs
+
+    changed = True
+    while changed and len(runs) > 1:
+        changed = False
+        for i, r in enumerate(runs):
+            if r["end"] - r["start"] >= min_run_s:
+                continue
+            prev = runs[i - 1] if i > 0 else None
+            nxt = runs[i + 1] if i + 1 < len(runs) else None
+            if prev is None and nxt is None:
+                break
+            if prev is None:
+                host = nxt
+            elif nxt is None:
+                host = prev
+            else:
+                host = (
+                    prev
+                    if (prev["end"] - prev["start"]) >= (nxt["end"] - nxt["start"])
+                    else nxt
+                )
+            host["start"] = min(host["start"], r["start"])
+            host["end"] = max(host["end"], r["end"])
+            runs.pop(i)
+            changed = True
+            break
+    return _coalesce(runs)
+
+
+def _bilingual_single_pass(model, mp4, lang, multilingual=False):
+    """One transcription pass over the whole file (the pre-code-switch path)."""
+    seg_it, info = model.transcribe(
+        mp4,
+        task="transcribe",
+        vad_filter=True,
+        language=lang,
+        multilingual=multilingual,
+    )
+    native_segments = [s for s in seg_it if s.text.strip()]
+    text_native = _join(native_segments)
+    detected = (getattr(info, "language", "") or "").lower() or (lang or "").lower()
+
+    if _is_english_like(detected):
+        return {
+            "lang": detected or "en",
+            "langs": [detected or "en"],
+            "lang_spans": [],
+            "code_switched": False,
+            "text_native": "",
+            "segments": [],
+            "text_en": text_native,
+            "en_segments": native_segments,
+        }
+
+    en_it, _info = model.transcribe(
+        mp4, task="translate", vad_filter=True, language=detected or lang
+    )
+    en_segments = [s for s in en_it if s.text.strip()]
+    return {
+        "lang": detected,
+        "langs": [detected],
+        "lang_spans": [],
+        "code_switched": False,
+        "text_native": text_native,
+        "segments": native_segments,
+        "text_en": _join(en_segments),
+        "en_segments": en_segments,
+    }
+
+
+def _bilingual_runs(model, mp4, runs):
+    """Decode each language run in its OWN language, keeping time order.
+
+    This is what makes a code-switched clip usable: the Mandarin stretch is
+    decoded as Mandarin and the English stretch as English, instead of one
+    tokenizer being forced across both. `lang_spans` records the attribution so
+    a sidecar says which language was spoken when.
+    """
+    native_segments = []
+    en_segments = []
+    good_runs = []
+    for run in runs:
+        clip = "%.2f,%.2f" % (run["start"], run["end"])
+        try:
+            it, _info = model.transcribe(
+                mp4,
+                task="transcribe",
+                vad_filter=True,
+                language=run["lang"],
+                clip_timestamps=clip,
+                condition_on_previous_text=False,
+            )
+            segs = [s for s in it if s.text.strip()]
+        except Exception as exc:
+            LOG.warning(
+                "native run %s of %s failed: %s", clip, os.path.basename(mp4), exc
+            )
+            segs = []
+        native_segments.extend(segs)
+        try:
+            eit, _einfo = model.transcribe(
+                mp4,
+                task="translate",
+                vad_filter=True,
+                language=run["lang"],
+                clip_timestamps=clip,
+                condition_on_previous_text=False,
+            )
+            en_segments.extend([s for s in eit if s.text.strip()])
+        except Exception as exc:
+            LOG.warning(
+                "translate run %s of %s failed: %s", clip, os.path.basename(mp4), exc
+            )
+        if segs:
+            good_runs.append(run)
+
+    spans = good_runs or runs
+    return {
+        "lang": spans[0]["lang"],
+        "langs": [r["lang"] for r in spans],
+        "lang_spans": spans,
+        "code_switched": True,
+        "text_native": _join(native_segments),
+        "segments": native_segments,
+        "text_en": _join(en_segments),
+        "en_segments": en_segments,
+    }
+
+
 def transcribe_bilingual(
     mp4: str, model_name: str = "base", language: str = LANG_AUTO
 ) -> dict:
@@ -755,17 +996,23 @@ def transcribe_bilingual(
     whisper's task="translate" emits English only -- it throws the source words
     away. That is wrong for a Chinese (or any non-English) talk: the original
     speech is itself indexable content, and a Chinese viewer or search should be
-    able to match it. So the model runs TWICE:
+    able to match it. So the model runs twice per language stretch:
 
-      pass 1  task="transcribe" -> native script + detected language
-      pass 2  task="translate"  -> English, pinned to what pass 1 heard
+      pass 1  task="transcribe" -> native script
+      pass 2  task="translate"  -> English
 
-    Pinning pass 2 to pass 1's detection matters: an unconstrained second pass
-    can guess a different language and translate the wrong source.
+    CODE SWITCHING (governor, 2026-11-26: "I might switch between the three
+    languages"): a single detect samples the opening 30s and then applies that
+    language to the WHOLE file, so a clip that opens in Mandarin and continues
+    in English is force-decoded as Mandarin throughout. So when the language is
+    auto-detected we first PROBE every ~30s window (encoder-only, cheap), merge
+    equal-language windows into runs, and decode each run in its own language.
+    `lang_spans` then records what was spoken when.
 
-    Costs ~2x CPU per clip versus translate-only (no YouTube quota either way).
-    Returns dict: lang, text_native, segments, text_en, en_segments. For English
-    or undetectable audio the native fields are empty and this is ~1 pass.
+    Costs ~2x CPU per clip versus translate-only, plus the probe (no YouTube
+    quota either way). For English or undetectable audio this collapses to a
+    single pass with no native track. Returns dict: lang, langs, lang_spans,
+    code_switched, text_native, segments, text_en, en_segments.
     """
     from faster_whisper import WhisperModel  # lazy: heavy dep
 
@@ -774,36 +1021,47 @@ def transcribe_bilingual(
     if want in ("", LANG_AUTO):
         want = None  # let whisper detect
 
-    seg_it, info = model.transcribe(
-        mp4, task="transcribe", vad_filter=True, language=want
-    )
-    native_segments = list(seg_it)
-    text_native = _join(native_segments)
-    detected = (getattr(info, "language", "") or "").lower()
+    if want is not None:
+        # An explicit language is a governor override: honour it, no probing.
+        return _bilingual_single_pass(model, mp4, want, multilingual=False)
 
-    if _is_english_like(detected):
-        # Already English: the "native" track IS the English text. Skip the
-        # second pass; keeping both would duplicate every word in the
-        # description and halve the usable budget for nothing.
-        return {
-            "lang": detected or "en",
-            "text_native": "",
-            "segments": [],
-            "text_en": text_native,
-            "en_segments": native_segments,
-        }
+    try:
+        probe = probe_languages(model, mp4)
+        runs = language_runs(probe.get("windows") or []) if probe else []
+    except Exception as exc:  # a probe must never cost us the transcript
+        LOG.warning("language probe unavailable for %s: %s", os.path.basename(mp4), exc)
+        probe, runs = {}, []
 
-    en_it, _info = model.transcribe(
-        mp4, task="translate", vad_filter=True, language=detected or want
+    if len(runs) > MAX_LANG_RUNS:
+        # Too fragmented to trust (noise, music, crosstalk). One multilingual
+        # pass still re-detects per window and beats forcing a single language.
+        LOG.info(
+            "%s probed %d language runs (>%d); using one multilingual pass",
+            os.path.basename(mp4),
+            len(runs),
+            MAX_LANG_RUNS,
+        )
+        return _bilingual_single_pass(model, mp4, None, multilingual=True)
+
+    if len(runs) > 1:
+        LOG.info(
+            "code-switched %s: %s",
+            os.path.basename(mp4),
+            ", ".join(
+                "%s %.0f-%.0fs" % (r["lang"], r["start"], r["end"]) for r in runs
+            ),
+        )
+        return _bilingual_runs(model, mp4, runs)
+
+    if probe and not runs:
+        # Probed fine but found no speech; let whisper's own path handle it.
+        return _bilingual_single_pass(model, mp4, None, multilingual=False)
+
+    # Single language confirmed by the probe: pin it. Pinning matters because an
+    # unpinned pass re-guesses per window and can translate the wrong source.
+    return _bilingual_single_pass(
+        model, mp4, runs[0]["lang"] if runs else None, multilingual=False
     )
-    en_segments = list(en_it)
-    return {
-        "lang": detected,
-        "text_native": text_native,
-        "segments": native_segments,
-        "text_en": _join(en_segments),
-        "en_segments": en_segments,
-    }
 
 
 def transcribe_en(mp4: str, model_name: str = "base", language: str = DEFAULT_LANG):
@@ -913,7 +1171,7 @@ def _geo_cache():
 # --------------------------------------------------------------------------- actions
 def _write_native_vtt(mp4: str, res: dict) -> str:
     """Write <file>.<lang>.vtt from the native segments; return its path."""
-    tag = (res.get("lang") or "und").lower()
+    tag = "mixed" if res.get("code_switched") else (res.get("lang") or "und").lower()
     path = mp4 + "." + tag + ".vtt"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(_label_vtt(build_vtt(res.get("segments") or []), tag))
@@ -934,10 +1192,22 @@ def enrich_one(mp4: str, sc: str, sidecar: dict, model: str, lang: str) -> bool:
 
     vtt_path = mp4 + ".en.vtt"
     with open(vtt_path, "w", encoding="utf-8") as fh:
-        fh.write(_label_vtt(build_vtt(segments), lang_spoken))
+        # Label the EN track "en": it holds the translation, so stamping it with
+        # the source language (as this did) mislabels a Chinese clip's English
+        # subtitles as Chinese.
+        fh.write(_label_vtt(build_vtt(segments), "en"))
     sidecar["transcript_en"] = text
     sidecar["vtt"] = os.path.basename(vtt_path)
     sidecar["lang"] = lang_spoken or None
+    # Which languages were spoken, and when. `langs` keeps a code-switched clip
+    # retrievable under EACH language it was spoken in, not just the opening one.
+    langs_spoken = list(res.get("langs") or ([lang_spoken] if lang_spoken else []))
+    sidecar["langs"] = langs_spoken or None
+    sidecar["code_switched"] = bool(res.get("code_switched"))
+    if res.get("lang_spans"):
+        sidecar["lang_spans"] = res["lang_spans"]
+    else:
+        sidecar.pop("lang_spans", None)
     if text_native:
         # The spoken language, verbatim -- indexable on its own terms instead
         # of only surviving as an English paraphrase.
@@ -972,6 +1242,7 @@ def enrich_one(mp4: str, sc: str, sidecar: dict, model: str, lang: str) -> bool:
         place,
         native=text_native,
         native_lang=lang_spoken,
+        native_langs=langs_spoken,
     )
     _write_sidecar(sc, sidecar)
     return True
