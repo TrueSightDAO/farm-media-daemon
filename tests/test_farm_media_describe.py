@@ -352,3 +352,100 @@ def test_run_reports_dict_when_no_manifests(tmp_path):
     assert isinstance(rep, dict)
     assert rep["manifests"] == 0
     assert "error" in rep
+
+
+# ---------------------------------------------------------------- usd ceiling
+def _index_manifest(tmp_path, n=3):
+    items = []
+    for i in range(n):
+        it = {"file": f"v{i}.mp4", "duration_s": 60.0}
+        items.append(it)
+    (tmp_path / "farm-usd.json").write_text(
+        json.dumps({"items": items}), encoding="utf-8"
+    )
+    return items
+
+
+def _stub_visual_with_frames(monkeypatch, calls):
+    """visual_one records each call and succeeds with a non-empty frame_index."""
+
+    def fake(entry, model=None, fracs=None, dense=False, force=False):
+        calls.append(entry.get("file"))
+        entry["frame_index"] = [{"ts": 0.5, "objects": ["cacao"]}]
+        return True
+
+    monkeypatch.setattr(fd.caps, "visual_one", fake)
+
+
+def test_index_pass_respects_usd_cap_and_stops_early(tmp_path, monkeypatch):
+    """A dollar ceiling must stop the pass BEFORE it can be exceeded."""
+    _index_manifest(tmp_path, n=10)
+    calls = []
+    _stub_visual_with_frames(monkeypatch, calls)
+    rep = fd.run(
+        manifest_dir=str(tmp_path),
+        model="base",
+        language="auto",
+        vision_model="",
+        limit=None,
+        passes={"index"},
+        dry_run=False,
+        index_path=str(tmp_path / "frame_index.json"),
+        max_usd=fd.caps.INDEX_CALL_USD_EST * 2.5,
+    )
+    assert rep["usd_cap_hit"] is True
+    assert len(calls) == 2, f"expected 2 calls under cap, got {len(calls)}"
+    assert rep["usd_estimated"] <= 2.5 * fd.caps.INDEX_CALL_USD_EST
+
+
+def test_index_pass_no_cap_by_default(tmp_path, monkeypatch):
+    """max_usd=0 means no ceiling -- the prior behaviour is preserved."""
+    _index_manifest(tmp_path, n=4)
+    calls = []
+    _stub_visual_with_frames(monkeypatch, calls)
+    rep = fd.run(
+        manifest_dir=str(tmp_path),
+        model="base",
+        language="auto",
+        vision_model="",
+        limit=None,
+        passes={"index"},
+        dry_run=False,
+        index_path=str(tmp_path / "frame_index.json"),
+        max_usd=0,
+    )
+    assert rep["usd_cap_hit"] is False
+    assert len(calls) == 4
+    assert rep["indexed"] == 4
+
+
+def test_usd_cap_is_before_the_call_not_after(tmp_path, monkeypatch):
+    """Cap smaller than one call -> zero calls. Never overspend to discover the cap."""
+    _index_manifest(tmp_path, n=5)
+    calls = []
+    _stub_visual_with_frames(monkeypatch, calls)
+    rep = fd.run(
+        manifest_dir=str(tmp_path),
+        model="base",
+        language="auto",
+        vision_model="",
+        limit=None,
+        passes={"index"},
+        dry_run=False,
+        index_path=str(tmp_path / "frame_index.json"),
+        max_usd=fd.caps.INDEX_CALL_USD_EST / 2,
+    )
+    assert calls == [], "cap below one call must make zero paid calls"
+    assert rep["usd_cap_hit"] is True
+    assert rep["indexed"] == 0
+
+
+def test_index_call_usd_constant_matches_measured_tokens():
+    """Guard the priced-in number so a silent edit can't make the cap a lie."""
+    est = (
+        fd.caps.INDEX_INPUT_TOKENS * fd.caps.USD_PER_MTOK_INPUT / 1_000_000
+        + fd.caps.INDEX_OUTPUT_TOKENS_EST * fd.caps.USD_PER_MTOK_OUTPUT / 1_000_000
+    )
+    assert abs(est - fd.caps.INDEX_CALL_USD_EST) < 1e-6
+    # measured 2026-11-29: 12 dense frames x 1100 tokens + 39 prompt
+    assert fd.caps.INDEX_INPUT_TOKENS == 13239
