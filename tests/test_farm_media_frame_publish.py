@@ -115,7 +115,7 @@ def test_publish_one_reports_no_image_without_uploading():
     calls = []
     status, _ = publish_one(
         {"farm_id": "f", "stem": "V", "t_s": 1.0, "path": "p", "source": "extract"},
-        fetch_preview=lambda k: b"x",
+        fetch_bytes=lambda k: b"x",
         extract=lambda u, t: None,
         put=lambda *a, **k: calls.append(1),
         repo="r",
@@ -133,7 +133,7 @@ def test_publish_one_uses_preview_bytes():
 
     status, _ = publish_one(
         {"farm_id": "f", "stem": "V", "t_s": 1.0, "path": "p", "source": "preview"},
-        fetch_preview=lambda k: b"PREVIEW",
+        fetch_bytes=lambda k: b"PREVIEW",
         extract=lambda u, t: b"EXTRACTED",
         put=put,
         repo="r",
@@ -144,3 +144,32 @@ def test_publish_one_uses_preview_bytes():
 
 def test_extract_frame_missing_url_returns_none():
     assert extract_frame("", 1.0, timeout=1) is None
+
+
+def test_publish_one_builds_a_full_url_for_preview_sources():
+    """A preview source must be fetched over HTTP, not as a bare S3 key.
+
+    Regression: main() passed fetch_url as the preview fetcher but publish_one
+    handed it the raw key ``previews/<farm>/<stem>.jpg``. urllib rejected the
+    schemeless string, the fetch helper swallowed it and returned None, so every
+    preview publish degraded to no_image and ok stayed 0.
+    """
+    seen = {}
+
+    def fake_fetch(url):
+        seen["url"] = url
+        return b"JPEGDATA"
+
+    entry = {
+        "farm_id": "cacau-na-veia-pacaje",
+        "stem": "IMG_9493",
+        "t_s": 4.0,
+        "source": "preview",
+        "path": "cacau-na-veia-pacaje/frames/IMG_9493_t4.0.jpg",
+    }
+    status, _ = publish_one(
+        entry, fake_fetch, lambda *a, **k: None, lambda *a, **k: (True, "ok"), "r", "t"
+    )
+    assert status == "ok"
+    assert seen["url"].startswith("http"), seen["url"]
+    assert seen["url"].endswith("previews/cacau-na-veia-pacaje/IMG_9493.jpg")
