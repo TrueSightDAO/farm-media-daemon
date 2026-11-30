@@ -88,6 +88,24 @@ def s3_key_of(url: str | None) -> str | None:
     return None
 
 
+def build_stem_index(s3_keys) -> dict:
+    """Map lowercased basename-stem -> [s3 keys].
+
+    A manifest entry with no ``raw_url`` cannot yield a key, yet the object is
+    often present under an *other* extension or prefix (``IMG_7.MOV`` stored as
+    ``IMG_7.mp4``). Deriving the key from the URL alone therefore reported
+    ``on_s3=False`` -- i.e. "absent from S3" -- for objects that were sitting in
+    the bucket. That is an absence-of-evidence read as evidence of absence.
+    """
+    if not s3_keys:
+        return {}
+    index: dict = {}
+    for k in s3_keys:
+        stem = os.path.splitext(os.path.basename(k))[0].lower()
+        index.setdefault(stem, []).append(k)
+    return index
+
+
 def on_github_image(name: str, tree_paths) -> bool | None:
     """True when the still exists on GitHub under a ``photos/`` directory."""
     if tree_paths is None:
@@ -123,7 +141,7 @@ def frame_on_github(stem: str, tree_paths) -> bool | None:
     return False
 
 
-def check_item(item: dict, tree_paths=None, s3_keys=None) -> dict:
+def check_item(item: dict, tree_paths=None, s3_keys=None, s3_stems=None) -> dict:
     """Evaluate every ingest criterion for one manifest item."""
     name = basename_of(item)
     video = is_video(name)
@@ -134,8 +152,13 @@ def check_item(item: dict, tree_paths=None, s3_keys=None) -> dict:
         key = s3_key_of(raw)
         if s3_keys is None:
             crit["on_s3"] = None
+        elif key and key in s3_keys:
+            crit["on_s3"] = True
         else:
-            crit["on_s3"] = bool(key and key in s3_keys)
+            # No key derivable (usually a missing raw_url): fall back to the
+            # basename stem before declaring the object absent.
+            stem = os.path.splitext(name)[0].lower()
+            crit["on_s3"] = bool(s3_stems and s3_stems.get(stem))
         crit["on_youtube"] = bool(_present(item, "yt_id"))
         crit["frame_on_github"] = frame_on_github(os.path.splitext(name)[0], tree_paths)
         preview = _present(item, "preview_url")
@@ -367,11 +390,12 @@ def main(argv=None) -> int:
 
     s3_errors: list = []
     s3_keys = None if args.no_s3 else fetch_s3_keys(errors=s3_errors)
+    s3_stems = build_stem_index(s3_keys)
 
     rows = []
     for _name, items in load_manifests(args.manifest_dir, args.farm):
         for it in items:
-            rows.append(check_item(it, tree, s3_keys))
+            rows.append(check_item(it, tree, s3_keys, s3_stems))
     if args.limit:
         rows = rows[: args.limit]
 
