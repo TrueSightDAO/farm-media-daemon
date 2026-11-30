@@ -197,6 +197,27 @@ def load_manifests(manifest_dir: str, farm: str | None = None):
         yield path[: -len(".json")], data["items"]
 
 
+def _json_safe(obj):
+    """Make ``summarise``'s output json-encodable.
+
+    ``summarise`` keys its counters by ``(criterion, label)`` tuples so the text
+    printer can unpack them. ``json.dumps`` rejects tuple keys outright, which
+    made ``--json`` raise ``TypeError`` for every run. The internal shape is
+    fine for the printer, so convert to ``"criterion:label"`` strings only on
+    the way out rather than losing the structure everywhere.
+    """
+    if isinstance(obj, dict):
+        return {
+            (
+                ":".join(str(part) for part in k) if isinstance(k, tuple) else k
+            ): _json_safe(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def summarise(rows) -> dict:
     """Aggregate per-criterion pass/fail/unknown counts plus a failure histogram."""
     per = defaultdict(Counter)
@@ -355,7 +376,9 @@ def main(argv=None) -> int:
         rows = rows[: args.limit]
 
     if args.json:
-        print(json.dumps({"rows": rows, "summary": summarise(rows)}, indent=2))
+        print(
+            json.dumps(_json_safe({"rows": rows, "summary": summarise(rows)}), indent=2)
+        )
         return 0
 
     print(
