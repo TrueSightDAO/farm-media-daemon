@@ -226,32 +226,66 @@ def fetch_github_tree(repo: str = GITHUB_RAW_REPO, token: str | None = None):
     return [e["path"] for e in data.get("tree") or [] if e.get("type") == "blob"]
 
 
-def fetch_s3_keys(bucket: str = DEFAULT_BUCKET):
-    """Return the set of S3 keys under raw/ and previews/, or None."""
+def _s3_credentials() -> dict:
+    """Resolve S3 credentials from the vault.
+
+    Uses the same keys as the daemon's own ``backfill_raw_url.py``. An earlier
+    version probed ``vault.get_aws_credentials()``, which the vault does not
+    implement -- so creds silently came back empty, the S3 client was
+    anonymous, every listing failed, and all 1052 videos reported
+    ``on_s3=unknown``. Never guess a vault method: use the keys the sibling
+    tools actually use.
+    """
+    try:
+        from app.vault import get_vault  # noqa: PLC0415
+
+        vault = get_vault()
+        ak = vault.get_value("aws_access_key_nelanco")
+        sk = vault.get_value("aws_secret_key_nelanco")
+        if ak and sk:
+            return {
+                "aws_access_key_id": str(ak).strip(),
+                "aws_secret_access_key": str(sk).strip(),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def fetch_s3_keys(bucket: str = DEFAULT_BUCKET, errors: list | None = None):
+    """Return the set of S3 keys under raw/ and previews/, or None.
+
+    ``errors`` (when given) collects a human-readable reason on failure, so an
+    auth/network failure is never reported as the same ``unknown`` as an
+    empty bucket. That conflation is what hid the bug for a whole session.
+    """
+
+    def _fail(msg):
+        if errors is not None:
+            errors.append(msg)
+        return None
+
     try:
         import boto3  # noqa: PLC0415
+    except Exception as exc:  # pragma: no cover - boto3 is a hard dep
+        return _fail(f"boto3 unavailable: {exc}")
 
-        try:
-            from app.vault import get_vault  # noqa: PLC0415
-
-            vault = get_vault()
-            creds = (
-                vault.get_aws_credentials()
-                if hasattr(vault, "get_aws_credentials")
-                else {}
-            )
-        except Exception:
-            creds = {}
+    creds = _s3_credentials()
+    try:
         client = boto3.client("s3", **creds) if creds else boto3.client("s3")
-        keys = set()
+    except Exception as exc:
+        return _fail(f"S3 client construction failed: {exc}")
+
+    keys = set()
+    try:
         for prefix in ("raw/", "previews/"):
             pager = client.get_paginator("list_objects_v2")
             for page in pager.paginate(Bucket=bucket, Prefix=prefix):
                 for obj in page.get("Contents") or []:
                     keys.add(obj["Key"])
-        return keys
-    except Exception:
-        return None
+    except Exception as exc:
+        return _fail(f"S3 listing failed for bucket {bucket}: {exc}")
+    return keys
 
 
 def main(argv=None) -> int:
@@ -272,7 +306,8 @@ def main(argv=None) -> int:
     if tree is None:
         tree = fetch_github_tree(token=os.environ.get("GITHUB_TOKEN"))
 
-    s3_keys = None if args.no_s3 else fetch_s3_keys()
+    s3_errors: list = []
+    s3_keys = None if args.no_s3 else fetch_s3_keys(errors=s3_errors)
 
     rows = []
     for _name, items in load_manifests(args.manifest_dir, args.farm):
@@ -288,7 +323,11 @@ def main(argv=None) -> int:
     print(
         f"github tree : {'unavailable (unknown)' if tree is None else str(len(tree)) + ' paths'}"
     )
-    print(f"s3 keys    : {'skipped (unknown)' if s3_keys is None else len(s3_keys)}")
+    if s3_keys is None:
+        reason = f" -- {s3_errors[0]}" if s3_errors else ""
+        print(f"s3 keys    : skipped (unknown){reason}")
+    else:
+        print(f"s3 keys    : {len(s3_keys)}")
     print()
     shown = [r for r in rows if (not args.only_fail) or not r["ingested"]]
     for r in shown:
