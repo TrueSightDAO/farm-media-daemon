@@ -26,6 +26,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -218,6 +219,73 @@ def fetch_github_tree(repo: str = GITHUB_RAW_REPO, token: str | None = None):
         ]
 
 
+def preview_url_from_frame(path: str, repo: str = GITHUB_RAW_REPO) -> str:
+    """Raw GitHub URL for a published frame shot.
+
+    A video's ``preview_url`` is its frame shot on GitHub (governor decision
+    2026-11-29), so publishing one frame satisfies BOTH the
+    ``frame_on_github`` criterion and the ``preview_url`` leg of
+    ``three_urls`` from a single upload.
+    """
+    return f"https://raw.githubusercontent.com/{repo}/main/{path}"
+
+
+def frame_stem(path: str) -> str:
+    """Recover the video stem from a frame path ``<farm>/frames/<stem>_t<sec>.jpg``."""
+    base = os.path.basename(path)
+    return base.rsplit("_t", 1)[0]
+
+
+def apply_preview_urls(manifest_dir, published_paths, repo=GITHUB_RAW_REPO):
+    """Write ``preview_url`` = the GitHub frame shot onto each published video.
+
+    Only *empty* ``preview_url`` values are written, and only for video items
+    (``is_video``).  Image manifests already carry 180 S3 preview URLs that are
+    correct for images and must not be clobbered.
+
+    Each manifest's original indentation is detected and reused so the diff is
+    a one-line-per-item change instead of a whole-file reformat.
+
+    Returns ``{file: url}`` describing what changed.
+    """
+    by_stem = {}
+    for p in published_paths:
+        by_stem.setdefault(frame_stem(p).lower(), preview_url_from_frame(p, repo))
+
+    changes = {}
+    for name in sorted(os.listdir(manifest_dir)):
+        if not name.endswith(".json") or name == "frame_index.json":
+            continue
+        fp = os.path.join(manifest_dir, name)
+        try:
+            with open(fp, encoding="utf-8") as fh:
+                raw = fh.read()
+            doc = json.loads(raw)
+        except Exception:
+            continue
+        touched = False
+        for it in doc.get("items") or []:
+            fn = str(it.get("file") or "")
+            if not is_video(fn):
+                continue
+            if str(it.get("preview_url") or "").strip():
+                continue
+            url = by_stem.get(stem_of(fn).lower())
+            if not url:
+                continue
+            it["preview_url"] = url
+            changes[fn] = url
+            touched = True
+        if not touched:
+            continue
+        m = re.search(r"\n( +)\"", raw)
+        indent = len(m.group(1)) if m else 2
+        with open(fp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=indent, ensure_ascii=False)
+            fh.write("\n")
+    return changes
+
+
 def publish_one(
     entry, fetch_bytes, extract, put, repo, token, message="Add frame shot"
 ):
@@ -318,16 +386,23 @@ def main(argv=None):
         return 2
 
     counts = {"ok": 0, "failed": 0, "no_image": 0}
+    published = []
     for i, entry in enumerate(plan, 1):
         status, detail = publish_one(
             entry, fetch_url, extract_frame, put_github, args.repo, token
         )
         counts[status] = counts.get(status, 0) + 1
+        if status == "ok":
+            published.append(entry["path"])
         if i % 25 == 0 or status != "ok":
             print(f"  ...{i}/{len(plan)} {counts}")
     print(
         f"published ok={counts['ok']} failed={counts['failed']} no_image={counts['no_image']}"
     )
+    # One upload satisfies two criteria: the frame shot IS this video's
+    # preview_url, so record it on the manifest immediately after publishing.
+    changes = apply_preview_urls(args.manifest_dir, published, args.repo)
+    print(f"preview_url written on {len(changes)} manifest items")
     return 0
 
 
