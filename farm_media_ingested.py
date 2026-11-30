@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.request
 from collections import Counter, defaultdict
 
@@ -255,6 +256,55 @@ def summarise(rows) -> dict:
     return {"totals": dict(totals), "criteria": {k: dict(v) for k, v in per.items()}}
 
 
+DEFAULT_MAX_CACHE_AGE_S = 3600
+
+
+def load_tree(
+    cache_path: str | None,
+    max_age_s: int = DEFAULT_MAX_CACHE_AGE_S,
+    token: str | None = None,
+    log=print,
+) -> tuple[list | None, str]:
+    """Resolve the repo path list, refusing to trust a stale cache.
+
+    A cache older than ``max_age_s`` is treated as a hint, not ground truth: we
+    re-fetch live and only fall back to the cache (with a noisy warning) if the
+    network is unavailable.  This matters because a cache written *before* new
+    frames were published made ``frame_on_github`` report those frames as
+    absent -- a stale cache answering a question about the present.
+    """
+    cached = None
+    cache_age = None
+    if cache_path and os.path.exists(cache_path):
+        try:
+            with open(cache_path, encoding="utf-8") as fh:
+                cached = json.load(fh)
+            cache_age = time.time() - os.path.getmtime(cache_path)
+        except (OSError, ValueError) as exc:
+            log(f"tree cache unreadable ({exc}); ignoring it")
+
+    fresh_enough = cache_age is not None and cache_age <= max_age_s
+    if fresh_enough:
+        return cached, f"cache (age {cache_age:.0f}s)"
+
+    live = fetch_github_tree(token=token)
+    if live is not None:
+        if cache_age is not None:
+            log(
+                f"tree cache stale (age {cache_age:.0f}s > {max_age_s}s); used live tree"
+            )
+        return live, "live"
+
+    if cached is not None:
+        log(
+            f"WARNING: live tree fetch failed and cache is stale "
+            f"(age {cache_age:.0f}s); results depend on an out-of-date listing"
+        )
+        return cached, f"STALE cache (age {cache_age:.0f}s)"
+
+    return None, "unavailable"
+
+
 def fetch_github_tree(repo: str = GITHUB_RAW_REPO, token: str | None = None):
     """Return the repo's full path list, or None when it cannot be fetched."""
     url = f"https://api.github.com/repos/{repo}/git/trees/main?recursive=1"
@@ -375,18 +425,23 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest-dir", required=True)
     ap.add_argument("--farm", help="only this manifest (stem)")
     ap.add_argument("--tree-cache", help="file with a JSON list of repo paths")
+    ap.add_argument(
+        "--max-cache-age-s",
+        type=int,
+        default=DEFAULT_MAX_CACHE_AGE_S,
+        help="re-fetch the tree when the cache is older than this (default 3600)",
+    )
     ap.add_argument("--no-s3", action="store_true", help="skip the S3 listing")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--only-fail", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)
 
-    tree = None
-    if args.tree_cache and os.path.exists(args.tree_cache):
-        with open(args.tree_cache, encoding="utf-8") as fh:
-            tree = json.load(fh)
-    if tree is None:
-        tree = fetch_github_tree(token=os.environ.get("GITHUB_TOKEN"))
+    tree, tree_source = load_tree(
+        args.tree_cache, args.max_cache_age_s, token=os.environ.get("GITHUB_TOKEN")
+    )
+    if tree_source != "live":
+        print(f"tree source: {tree_source}", file=sys.stderr)
 
     s3_errors: list = []
     s3_keys = None if args.no_s3 else fetch_s3_keys(errors=s3_errors)
