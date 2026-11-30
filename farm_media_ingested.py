@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import urllib.request
 from collections import Counter, defaultdict
 
@@ -226,6 +227,44 @@ def fetch_github_tree(repo: str = GITHUB_RAW_REPO, token: str | None = None):
     return [e["path"] for e in data.get("tree") or [] if e.get("type") == "blob"]
 
 
+def _import_get_vault():
+    """Import ``get_vault`` even when the autopilot root is not on sys.path.
+
+    The vault lives beside the daemon root, not beside this script, so a plain
+    ``from app.vault import get_vault`` only works when ``PYTHONPATH`` happens
+    to include it. When it does not, the import raises and the checker silently
+    degrades to ``on_s3=unknown`` for every video -- indistinguishable from a
+    real auth failure at a glance. Resolve it explicitly instead of relying on
+    the caller's environment.
+    """
+    try:
+        from app.vault import get_vault  # noqa: PLC0415
+
+        return get_vault
+    except ImportError:
+        pass
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.environ.get("TRUESIGHT_AUTOPILOT_ROOT", ""),
+        os.path.dirname(here),  # repo checked out inside the autopilot root
+        "/opt/truesight_autopilot",
+    ]
+    for root in candidates:
+        if not root:
+            continue
+        pkg = os.path.join(root, "app", "vault.py")
+        if not os.path.exists(pkg):
+            continue
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from app.vault import get_vault  # noqa: PLC0415
+
+        return get_vault
+
+    raise ImportError("app.vault not found; set TRUESIGHT_AUTOPILOT_ROOT")
+
+
 def _s3_credentials() -> dict:
     """Resolve S3 credentials from the vault.
 
@@ -237,8 +276,7 @@ def _s3_credentials() -> dict:
     tools actually use.
     """
     try:
-        from app.vault import get_vault  # noqa: PLC0415
-
+        get_vault = _import_get_vault()
         vault = get_vault()
         ak = vault.get_value("aws_access_key_nelanco")
         sk = vault.get_value("aws_secret_key_nelanco")
