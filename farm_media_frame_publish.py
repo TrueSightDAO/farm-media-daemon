@@ -89,21 +89,42 @@ def first_frame_by_file(frame_index_entries):
     return best
 
 
-def build_plan(frame_index_entries, tree_paths, preview_keys, raw_url_keys, limit=None):
-    """Return the frames that still need publishing, never re-doing a done one."""
+def build_plan(
+    frame_index_entries, tree_paths, preview_keys, raw_url_keys, limit=None, stats=None
+):
+    """Return the frames that still need publishing, never re-doing a done one.
+
+    ``stats`` (an optional dict) is filled in with the reason each entry was
+    dropped. Dropping them silently made a run that could not source any image
+    for 183 of 819 videos look complete: the plan was non-empty, the exit code
+    was 0, and the only trace of the gap was arithmetic in the caller's head.
+    A caller can now say how many videos this tool structurally cannot cover.
+    """
     plan = []
+    if stats is not None:
+        stats.update(
+            {"videos": 0, "already_on_github": 0, "no_image_source": 0, "not_video": 0}
+        )
     for (farm, fname), t_s in sorted(first_frame_by_file(frame_index_entries).items()):
+        if stats is not None:
+            stats["videos"] += 1
         if not is_video(fname):
+            if stats is not None:
+                stats["not_video"] += 1
             continue
         stem = stem_of(fname)
         path = frame_target_path(farm, stem, t_s)
         if path in tree_paths:
+            if stats is not None:
+                stats["already_on_github"] += 1
             continue
         source = choose_source(
             s3_preview_key(farm, stem) in preview_keys,
             (farm, fname) in raw_url_keys,
         )
         if source is None:
+            if stats is not None:
+                stats["no_image_source"] += 1
             continue
         plan.append(
             {
@@ -366,13 +387,26 @@ def main(argv=None):
             f"WARN: no S3 preview listing ({type(e).__name__}) — will extract via ffmpeg"
         )
 
-    plan = build_plan(entries, tree, preview_keys, raw_url_keys, args.limit or None)
+    stats = {}
+    plan = build_plan(
+        entries, tree, preview_keys, raw_url_keys, args.limit or None, stats
+    )
     by_src = {}
     for p in plan:
         by_src[p["source"]] = by_src.get(p["source"], 0) + 1
     print(f"frame_index entries: {len(entries)}")
     print(f"already on GitHub : {len(tree)} paths")
-    print(f"to publish        : {len(plan)}  {by_src}")
+    print(f"videos in index   : {stats.get('videos', 0)}")
+    print(f"  already framed  : {stats.get('already_on_github', 0)}")
+    print(f"  to publish      : {len(plan)}  {by_src}")
+    unsourced = stats.get("no_image_source", 0)
+    if unsourced:
+        print(
+            f"  UNPUBLISHABLE   : {unsourced} video(s) have neither an S3 preview nor "
+            "a raw_url, so no frame can be sourced for them and this run can never "
+            "cover them -- they need a raw_url backfill (backfill_raw_url.py) first",
+            file=sys.stderr,
+        )
 
     if not plan:
         return 0
