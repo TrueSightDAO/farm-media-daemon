@@ -421,6 +421,7 @@ def main(argv=None):
 
     counts = {"ok": 0, "failed": 0, "no_image": 0}
     published = []
+    problems = []
     for i, entry in enumerate(plan, 1):
         status, detail = publish_one(
             entry, fetch_url, extract_frame, put_github, args.repo, token
@@ -428,11 +429,21 @@ def main(argv=None):
         counts[status] = counts.get(status, 0) + 1
         if status == "ok":
             published.append(entry["path"])
+        else:
+            # Keep the reason. publish_one already returned it; discarding it
+            # left "failed=5 no_image=116" on the last bulk run with no way to
+            # tell which files they were or why, so the tail was untriageable
+            # without re-running the whole plan.
+            problems.append((status, entry["path"], entry.get("source", ""), detail))
         if i % 25 == 0 or status != "ok":
             print(f"  ...{i}/{len(plan)} {counts}")
     print(
         f"published ok={counts['ok']} failed={counts['failed']} no_image={counts['no_image']}"
     )
+    if problems:
+        print(f"\nUNRESOLVED ({len(problems)}) -- re-run with --limit/--apply to retry:")
+        for status, path, source, detail in problems:
+            print(f"  {status:<9} {path}  [source={source or 'n/a'}]  {detail}")
     # One upload satisfies two criteria: the frame shot IS this video's
     # preview_url, so record it on the manifest immediately after publishing.
     changes = apply_preview_urls(args.manifest_dir, published, args.repo)
