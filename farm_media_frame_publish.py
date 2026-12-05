@@ -90,7 +90,13 @@ def first_frame_by_file(frame_index_entries):
 
 
 def build_plan(
-    frame_index_entries, tree_paths, preview_keys, raw_url_keys, limit=None, stats=None
+    frame_index_entries,
+    tree_paths,
+    preview_keys,
+    raw_url_keys,
+    limit=None,
+    stats=None,
+    raw_url_map=None,
 ):
     """Return the frames that still need publishing, never re-doing a done one.
 
@@ -134,6 +140,14 @@ def build_plan(
                 "t_s": t_s,
                 "path": path,
                 "source": source,
+                # Carry the manifest's own raw_url through to publish_one. It
+                # used to be dropped here, so the extract branch fell back to a
+                # constructed f"{S3_BASE}/raw/{farm}/{file}" -- and the farm id
+                # is not always the S3 prefix ("paulo-la-do-sitio-para" lives
+                # under raw/paulo-la-do-sitio/), so all 116 extract entries
+                # 403'd and reported no_image. The URL was in the manifest the
+                # whole time.
+                "raw_url": (raw_url_map or {}).get((farm, fname), ""),
             }
         )
         if limit and len(plan) >= limit:
@@ -350,6 +364,7 @@ def main(argv=None):
     tree = set(fetch_github_tree(args.repo, token or None))
 
     raw_url_keys = set()
+    raw_url_map = {}
     for name in os.listdir(args.manifest_dir):
         if not name.endswith(".json") or name == "frame_index.json":
             continue
@@ -360,8 +375,11 @@ def main(argv=None):
         except Exception:
             continue
         for it in items:
-            if (it.get("raw_url") or "").strip():
-                raw_url_keys.add((farm, os.path.basename(str(it.get("file", "")))))
+            url = (it.get("raw_url") or "").strip()
+            if url:
+                key = (farm, os.path.basename(str(it.get("file", ""))))
+                raw_url_keys.add(key)
+                raw_url_map[key] = url
 
     # previews are enumerated from S3 when creds are available
     preview_keys = set()
@@ -389,7 +407,13 @@ def main(argv=None):
 
     stats = {}
     plan = build_plan(
-        entries, tree, preview_keys, raw_url_keys, args.limit or None, stats
+        entries,
+        tree,
+        preview_keys,
+        raw_url_keys,
+        args.limit or None,
+        stats,
+        raw_url_map,
     )
     by_src = {}
     for p in plan:
@@ -441,7 +465,9 @@ def main(argv=None):
         f"published ok={counts['ok']} failed={counts['failed']} no_image={counts['no_image']}"
     )
     if problems:
-        print(f"\nUNRESOLVED ({len(problems)}) -- re-run with --limit/--apply to retry:")
+        print(
+            f"\nUNRESOLVED ({len(problems)}) -- re-run with --limit/--apply to retry:"
+        )
         for status, path, source, detail in problems:
             print(f"  {status:<9} {path}  [source={source or 'n/a'}]  {detail}")
     # One upload satisfies two criteria: the frame shot IS this video's

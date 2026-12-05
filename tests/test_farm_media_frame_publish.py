@@ -138,6 +138,56 @@ def test_build_plan_reports_the_videos_it_cannot_source():
     assert stats["no_image_source"] == 1
 
 
+def test_build_plan_carries_manifest_raw_url_into_the_plan():
+    """The extract branch must use the manifest's raw_url, not a constructed one.
+
+    build_plan dropped raw_url, so publish_one fell back to
+    f"{S3_BASE}/raw/{farm}/{file}". The farm id is not always the S3 prefix --
+    "paulo-la-do-sitio-para" lives under raw/paulo-la-do-sitio/ -- so all 116
+    extract entries returned 403 and were counted as no_image even though the
+    correct URL was in the manifest all along.
+    """
+    entries = [{"farm_id": "f-para", "file": "A.MOV", "t_s": 1.0}]
+    real = "https://s3.us-east-1.amazonaws.com/b/raw/f/A.MOV"
+    plan = build_plan(
+        entries,
+        set(),
+        set(),
+        {("f-para", "A.MOV")},
+        raw_url_map={("f-para", "A.MOV"): real},
+    )
+    assert plan[0]["raw_url"] == real
+
+
+def test_publish_one_extracts_from_the_manifest_url(monkeypatch):
+    """publish_one prefers entry['raw_url'] and never 403s on a wrong prefix."""
+    seen = {}
+
+    def fake_extract(url, t_s, timeout=180):
+        seen["url"] = url
+        return b"jpg"
+
+    entry = {
+        "farm_id": "f-para",
+        "file": "A.MOV",
+        "stem": "A",
+        "t_s": 1.0,
+        "path": "f-para/frames/A_t1.000.jpg",
+        "source": "extract",
+        "raw_url": "https://s3.us-east-1.amazonaws.com/b/raw/f/A.MOV",
+    }
+    status, _ = publish_one(
+        entry,
+        fetch_bytes=lambda u: None,
+        extract=fake_extract,
+        put=lambda *a, **k: (True, "sha"),
+        repo="o/r",
+        token="t",
+    )
+    assert status == "ok"
+    assert seen["url"] == "https://s3.us-east-1.amazonaws.com/b/raw/f/A.MOV"
+
+
 def test_build_plan_stats_optional_backwards_compatible():
     """Existing three-arg callers keep working."""
     entries = [{"farm_id": "f", "file": "V.MOV", "t_s": 1.0}]
