@@ -111,6 +111,40 @@ def test_build_plan_respects_limit():
     assert len(build_plan(entries, set(), set(), raws, limit=2)) == 2
 
 
+def test_build_plan_reports_the_videos_it_cannot_source():
+    """An unsourceable video must be counted, not silently dropped.
+
+    The real manifests have videos with neither an S3 preview nor a raw_url.
+    Those were skipped by a bare ``continue``, so a run that structurally could
+    not cover 183 of 819 videos still exited 0 with a non-empty plan and read as
+    complete. ``stats`` makes the shortfall reportable.
+    """
+    entries = [
+        {"farm_id": "f", "file": "HAVE.MOV", "t_s": 1.0},
+        {"farm_id": "f", "file": "ORPHAN.MOV", "t_s": 2.0},
+        {"farm_id": "f", "file": "DONE.MOV", "t_s": 3.0},
+    ]
+    stats = {}
+    plan = build_plan(
+        entries,
+        tree_paths={frame_target_path("f", "DONE", 3.0)},
+        preview_keys=set(),
+        raw_url_keys={("f", "HAVE.MOV"), ("f", "DONE.MOV")},
+        stats=stats,
+    )
+    assert [p["file"] for p in plan] == ["HAVE.MOV"]
+    assert stats["videos"] == 3
+    assert stats["already_on_github"] == 1
+    assert stats["no_image_source"] == 1
+
+
+def test_build_plan_stats_optional_backwards_compatible():
+    """Existing three-arg callers keep working."""
+    entries = [{"farm_id": "f", "file": "V.MOV", "t_s": 1.0}]
+    plan = build_plan(entries, set(), set(), {("f", "V.MOV")})
+    assert len(plan) == 1
+
+
 def test_publish_one_reports_no_image_without_uploading():
     calls = []
     status, _ = publish_one(
