@@ -40,6 +40,47 @@ It **never touches GitHub** — manifests are committed deliberately by a Sophia
 - `farm-media-captions backfill` — enrich, then attach caption tracks + EN descriptions to already-uploaded videos (429-aware).
 - `farm-media-captions visual [--limit N] [--dry-run]` — LLM vision captions for archived clips: Gemini Flash samples ~3 frames straight from the S3 URL (no download) and writes `visual_description` + `visual_framing` / `visual_setting` / `visual_subjects` / `product_in_frame` into `<zip>.archive.json`, appending the visual gist to `description`. Idempotent on `visual_description` (a described clip is never re-billed); failures bump `visual_attempts` and stop after 3. Requires `GEMINI_API_KEY`.
 - `farm-media-daemon` — run the daemon (systemd unit provided).
+- `farm_media_frame_publish.py [--limit N] [--apply]` — publish one frame shot per video into GitHub (`farm-media-raw/<farm>/frames/`), sourced from the paid S3 `previews/` object or extracted locally with ffmpeg, and write `preview_url` back to the manifest. Idempotent: skips frames already in the repo tree. Dry-run by default.
+- `farm_media_ingested.py --manifest-dir DIR [--json] [--only-fail]` — classify every manifest item as `ingested` per the definition below and report **per criterion**, so a failure never hides behind one boolean.
+
+## GitHub token — `TRUESIGHT_DAO_AUTOPILOT`
+
+The tools that write to GitHub (`farm_media_frame_publish.py`, `farm_media_publisher.py`)
+read the token from the `TRUESIGHT_DAO_AUTOPILOT` env var (override with `--token-env`).
+It lives in `/opt/truesight_autopilot/.env`, which is **not** exported into an interactive
+shell — sourcing it is not enough, it must be **exported**, or the tool exits 2:
+
+    set -a; . /opt/truesight_autopilot/.env; set +a   # set -a exports every assignment
+    python3 farm_media_frame_publish.py --apply      # now sees the token
+
+A plain `. /opt/truesight_autopilot/.env` leaves the var unexported, so `--apply` stops
+with `ERROR: TRUESIGHT_DAO_AUTOPILOT not set` and exit code 2. The error is printed, not
+swallowed — but from a cron log the line is easy to mistake for "nothing to do", because
+the run is otherwise silent. Check the exit code, not the absence of output.
+
+**Always run from a clean `origin/main` worktree.** The repo is edited on feature branches,
+so a long-lived checkout can be missing tools that exist on `main`:
+
+    git fetch -q origin && git worktree add -f /tmp/wt_main origin/main
+
+## The `ingested` definition
+
+Two deliberately different standards (per Governor Gary Teh); every criterion is reported
+per item so it is clear *which* gate failed:
+
+- **IMAGE `ingested`** ⇔ on GitHub (`farm-media-raw/<farm>/photos/<file>`) **AND** a URL
+  recorded in the manifest **AND** `objects`/`scene` recorded.
+- **VIDEO `ingested`** ⇔ on S3 (`raw/` object exists) **AND** on YouTube (`yt_id`) **AND** a
+  frame shot on GitHub **AND** three locators in the manifest (`raw_url`, `preview_url`,
+  `yt_id`) **AND** `transcribed` **AND** `objects`/`frame_index` recorded.
+
+A criterion that **cannot** be evaluated (no GitHub token, no S3 listing) is reported as
+`unknown` and is **never** silently counted as a pass. Do not pass a stale tree cache: the
+checker refuses one older than `--max-cache-age-s` rather than answer a question about the
+present with a cache from last week.
+
+    python3 farm_media_ingested.py --manifest-dir /opt/truesight_autopilot/farm_media_manifests --json
+    python3 farm_media_ingested.py --manifest-dir DIR --farm cleide --only-fail
 
 ## Systemd
 - `systemd/farm-media-daemon.service` — YouTube worker.
